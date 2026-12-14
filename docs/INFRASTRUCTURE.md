@@ -1,64 +1,64 @@
 ---
 
-## 🛠️ Infrastructure as Code Specification
+## Infrastructure as code
 
-_A detailed breakdown of the 7-layer modular Bicep architecture used to provision the FinSolve IDP ecosystem._
+_The Bicep modules in `FinSolve.IDP.Deployment/infrastructure/` that provision the FinSolve IDP resources._
 
 > [!TIP]
-> **IaC Strategy:** By utilizing a modular Bicep design, we ensure 100% environment parity and eliminate "configuration drift." Each layer is decoupled, allowing for independent scaling and maintenance of the cloud resources.
+> **IaC approach:** `main.bicep` wires seven modules together, and the same template and parameter file (`parameters/main.json`) are used by the pipeline. Defining everything in Bicep keeps environments reproducible and reduces configuration drift. Role assignments are the main gap (see the end of this document).
 
-### Resource Dependency & Module Graph
+### Resource dependency and module graph
 ![IaC Resource Map](../assets/imgs/iac.png)
 
 ---
 
-### 1. Compute Layer (`functionapp.bicep`)
-The heart of the system, configured for high security and performance.
-* **Resource Plan:** Utilizes the **Y1 Dynamic tier** (Serverless Consumption) to align perfectly with FinOps goals.
-* **Identity-Driven Security:** Uses **System-Assigned Managed Identity** to eliminate the need for hardcoded connection strings in application settings.
-* **Runtime:** Built for **.NET Isolated**, providing a clean architectural separation between the function host and the application code.
+### 1. Compute (`functionapp.bicep`)
+* **Plan:** Consumption, SKU `Y1` / tier `Dynamic`. The site has `kind: functionapp` without `reserved: true`, so it is a Windows Consumption app.
+* **Identity:** System-assigned managed identity. The app settings point at resources by name or endpoint instead of connection strings:
+  * `AzureWebJobsStorage__accountName` + `AzureWebJobsStorage__credential = managedidentity`
+  * `ServiceBusConnection__fullyQualifiedNamespace`
+  * `CosmosDbAccountEndpoint`, `Cosmos__Database`, `Cosmos__*Container`
+  * `StorageAccountName`, `KeyVaultUri`
+* **Exceptions:** `APPLICATIONINSIGHTS_CONNECTION_STRING` is set as an app setting. No content share settings (`WEBSITE_CONTENTAZUREFILECONNECTIONSTRING`, `WEBSITE_CONTENTSHARE`) are defined.
+* **Runtime:** Functions v4 (`~4`), `dotnet-isolated`.
 
 ---
 
-### 2. Messaging Layer (`servicebus.bicep`)
-Handles the asynchronous orchestration and reliable delivery of document events.
-* **Topic-Based Routing:** Uses a single topic (`idp-documents`) with specific **SQL Filters** for fine-grained message routing (e.g., `sys.Label = 'MetadataValidated'`).
-* **Resiliency:** Configured with a `maxDeliveryCount` of 5 and `deadLetteringOnMessageExpiration` to ensure no data is lost during transient failures.
+### 2. Messaging (`servicebus.bicep`)
+* **Namespace:** Standard tier.
+* **Topic-based routing:** One topic, `idp-documents`, with four subscriptions (`metadata-validated`, `processing-completed`, `summary-created`, `pdf-generated`). Each replaces the `$Default` rule with `1=0` and adds a SQL filter such as `sys.Label = 'MetadataValidated'`.
+* **Resiliency:** Every subscription has `maxDeliveryCount: 5` and `deadLetteringOnMessageExpiration: true`. Duplicate detection is not enabled.
 
 ---
 
-### 3. Data Persistence (`cosmos.bicep`)
-Stores document state and processing results with enterprise-grade consistency.
-* **Serverless Mode:** Explicitly enabled to ensure **zero costs** during idle periods.
-* **Multi-Container Design:** Segregates data into specialized containers: `processingResults`, `documentStatus`, and a dedicated store for system observability.
+### 3. Data persistence (`cosmos.bicep`)
+* **Account:** NoSQL API with the `EnableServerless` capability, single region, session consistency.
+* **Database:** `idp-db` with three containers: `processingResults` (`/documentId`), `documentStatus` (`/documentId`) and `deadLetters` (`/messageId`).
 
 ---
 
-### 4. Ingestion & Eventing (`eventgrid.bicep`)
-The reactive entry point for the entire pipeline.
-* **System Topic:** Configured for `Microsoft.Storage.StorageAccounts` to listen for new file uploads.
-* **Granular Filtering:** Only triggers for `BlobCreated` events within the specific `/blobs/documents/` path, preventing unnecessary and costly function executions.
+### 4. Ingestion and eventing (`eventgrid.bicep`)
+* **System topic:** `idp-blob-uploads` on the storage account (`Microsoft.Storage.StorageAccounts`).
+* **Subscription:** `idp-metadata-sub` delivers to the `MetadataValidation` function, filtered to `Microsoft.Storage.BlobCreated` and subjects beginning with `/blobServices/default/containers/documents/blobs/`.
+* **Not configured:** dead-letter destination and custom retry policy (defaults apply).
 
 ---
 
-### 5. Secure Storage (`storage.bicep`)
-The foundation for raw data and internal function state.
-* **Security Hardening:** Enforces **TLS 1.2** and strictly disables `allowBlobPublicAccess`.
-* **Hot Tier:** Optimized for low-latency access to active document uploads.
+### 5. Storage (`storage.bicep`)
+* **Account:** StorageV2, Standard_LRS, Hot access tier.
+* **Hardening:** `minimumTlsVersion: TLS1_2` and `allowBlobPublicAccess: false`; the `documents` container has public access `None`.
 
 ---
 
-### 6. Secrets Management (`keyvault.bicep`)
-Centralized security for any non-identity-based credentials.
-* **Protection:** Features `enableSoftDelete` and `enablePurgeProtection` to prevent accidental loss of critical security assets.
-* **RBAC Ready:** Deploys favoring **Azure RBAC** for more granular and modern access control compared to legacy access policies.
+### 6. Secrets (`keyvault.bicep`)
+* **Protection:** `enableSoftDelete` and `enablePurgeProtection` are on.
+* **Access model:** `enableRbacAuthorization` is not set, so the vault uses access policies, and the policy list is empty. The Function App cannot read secrets until access is granted. Today Key Vault is only used by the health check.
 
 ---
 
-### 7. Observability Layer (`appinsights.bicep`)
-Provides the "Deep Lens" into system performance and cost.
-* **Application Type:** Configured as `web` to support the distributed tracing requirements of an event-driven Function App.
-* **Telemetry:** Acts as the primary data source for monitoring system health and providing data for **FinOps cost-allocation**.
+### 7. Observability (`appinsights.bicep`)
+* **Resource:** Application Insights, `kind: web`, not linked to a Log Analytics workspace.
+* **Telemetry:** 5% sampling is configured in `host.json` and in `Program.cs`. Dependency tracking is turned off in `Program.cs`.
 
 > [!NOTE]
-> All modules follow the **Principle of Least Privilege**, ensuring that each resource only has the specific permissions required to perform its designated task within the pipeline.
+> **Role assignments are missing.** The Bicep files contain no `roleAssignments`, so the managed identity gets no data-plane roles on Storage, Service Bus, Cosmos DB or Key Vault from the templates. Least privilege is the intent, but it has to be added to Bicep (see README, Known limitations).

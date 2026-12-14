@@ -1,10 +1,10 @@
 <p align="center">
   <h1 align="center">FinSolve IDP</h1>
   <p align="center">
-    <strong>Enterprise-Grade Serverless Intelligent Document Processing</strong>
+    <strong>Serverless, event-driven document pipeline on Azure</strong>
   </p>
   <p align="center">
-    Automating financial workflows with a cost-aware, event-driven architecture on Azure.
+    Uploaded documents are validated, processed in a chain of Azure Functions connected by Service Bus, and the results are stored in Cosmos DB.
   </p>
 </p>
 
@@ -12,118 +12,171 @@
   <img src="https://img.shields.io/badge/Azure-Cloud--Native-0089D6?logo=microsoftazure" alt="Azure">
   <img src="https://img.shields.io/badge/Infrastructure-Bicep%20(IaC)-B15DA1" alt="Bicep">
   <img src="https://img.shields.io/badge/Architecture-Event--Driven-orange" alt="Event-Driven">
-  <img src="https://img.shields.io/badge/FinOps-Optimized-brightgreen" alt="FinOps">
 </p>
 
 <p align="center">
-  <a href="docs/REQUIREMENTS.md">📋 Requirements</a> | 
-  <a href="docs/ARCHITECTURE.md">🏗️ Architecture</a> | 
-  <a href="docs/INFRASTRUCTURE.md">🛠️ Infrastructure</a> | 
-  <a href="docs/WORKFLOW.md">🚀 Workflow</a> | 
-  <a href="docs/STRATEGY.md">🎯 Strategy</a>
+  <a href="docs/REQUIREMENTS.md">Requirements</a> |
+  <a href="docs/ARCHITECTURE.md">Architecture</a> |
+  <a href="docs/INFRASTRUCTURE.md">Infrastructure</a> |
+  <a href="docs/WORKFLOW.md">Workflow</a> |
+  <a href="docs/STRATEGY.md">FinOps & risks</a>
 </p>
 
 ---
 
-## 📈 System Performance & FinOps Impact
-_How the system transforms manual labor into a high-efficiency, low-cost pipeline._
+## What it does
 
-| Metric | Manual Processing | FinSolve IDP | Improvement |
-| :--- | :--- | :--- | :--- |
-| **Time per Document** | ~5-10 mins | **< 10 seconds** | **98% reduction** |
-| **Cost per 1k Docs** | $$$ (Labor) | **~1.30 SEK** | **Fractional** |
-| **Availability** | Working hours | **24/7 Serverless** | **Infinite** |
+1. A file is uploaded to the `documents` blob container.
+2. Event Grid sends the `BlobCreated` event to the `MetadataValidation` function, which checks the file type, reads the text, checks for duplicates and publishes a message to the Service Bus topic `idp-documents`.
+3. Four Service Bus–triggered functions run in sequence, each one on its own topic subscription:
+   `HeavyProcessing` → `SummaryGenerator` → `PdfGenerator` → `FinalizationFunction`.
+4. The final status is written to Cosmos DB (`documentStatus`). Messages that fail 5 times are dead-lettered and saved to the `deadLetters` container by the DLQ handlers.
+
+Supported file types: **PDF, TXT, CSV, DOCX**. `.json` is recognised but rejected (no reader implemented yet).
+
+The processing steps are deliberately simple today: no AI or Document Intelligence is used. `HeavyProcessing` records basic facts (file size), and the summary is a template string. The project focuses on the pipeline, not on the extraction.
 
 ---
 
-## 🏗️ The Event-Driven Pipeline (Visualized)
-> [!TIP]
-> **Architecture Walkthrough:** Below is the high-level flow of the FinSolve IDP. By moving away from traditional polling and monolithic processing, we achieve a system that is both resilient to spikes and extremely cost-efficient.
+## Targets
+
+No load tests or measurements are checked into this repo, so these are targets, not results.
+
+| Metric | Target |
+| :--- | :--- |
+| **End-to-end time per document** | < 10 seconds (target) |
+| **Cost per 1,000 documents** | < 2 SEK (target) |
+| **Volume** | 0 – 10,000 documents per day without manual scaling (target) |
+| **Availability** | 24/7 on serverless consumption plans |
+
+---
+
+## The event-driven pipeline
 
 <p align="center">
-  <img src="./assets/imgs/Decision Path Selection Flow-2026-01-15-124635.png" width="800" alt="Architecture of the event-driven pipeline" />
+  <img src="./assets/imgs/architecture-overview.png" width="800" alt="Architecture of the event-driven pipeline" />
 </p>
 
----
-
-## 🧠 Architectural Core Principles
-> "As a Senior Engineer, I don't just build features; I architect solutions for scale, reliability, and cost-efficiency."
-
-### 1. Event-Driven Orchestration
-We use **Azure Service Bus** as a managed buffer between ingestion and heavy processing. This prevents "Function Overload" and ensures that spikes in traffic don't lead to dropped messages or billing spikes.
-
-### 2. Zero-Trust Infrastructure (Bicep)
-The entire ecosystem is defined via **Azure Bicep**, ensuring 100% reproducible environments.
-- **Identity-Driven:** Uses **Managed Identities**—no connection strings or keys are stored in the code.
-- **Modular Design:** Decoupled modules for Networking, Compute, Messaging, and Storage.
-
-### 3. CI/CD & Automation
-A robust **GitHub Actions** pipeline synchronizes infrastructure state with application deployment.
-- **OIDC Security:** Uses OpenID Connect for Azure authentication, eliminating long-lived secrets.
-- **Environment Integrity:** Automated builds ensure only high-quality code reaches `main`.
+_The diagram shows the original design. The Logic App and the "Function #1 / #2" names are not in the current code; see [Architecture](docs/ARCHITECTURE.md) for the functions as implemented._
 
 ---
 
-## 🏁 Getting Started
+## Core principles
+
+### 1. Event-driven orchestration
+**Azure Service Bus** sits between the processing steps. One topic (`idp-documents`) carries all messages, and each subscription uses a SQL filter on the message label to pick out its step. Spikes are queued instead of hitting downstream services at once.
+
+### 2. Identity-first infrastructure (Bicep)
+All Azure resources are defined in **Bicep** modules (storage, Event Grid, Service Bus, Cosmos DB, Key Vault, Application Insights, Function App).
+- **Managed identity:** The Function App has a system-assigned managed identity. Blob Storage, Service Bus, Cosmos DB, Key Vault and the host storage (`AzureWebJobsStorage__accountName` + `__credential=managedidentity`) are accessed without connection strings or keys.
+- **Exceptions:** Application Insights is configured with `APPLICATIONINSIGHTS_CONNECTION_STRING`. No content share settings (`WEBSITE_CONTENTAZUREFILECONNECTIONSTRING` / `WEBSITE_CONTENTSHARE`) are defined in Bicep. Locally, `AzureWebJobsStorage` uses the Azurite connection string `UseDevelopmentStorage=true`.
+- **Role assignments are not in Bicep yet:** the identity's permissions on Storage, Service Bus, Cosmos DB and Key Vault must be granted outside the templates (see Known limitations).
+
+### 3. CI/CD
+Two **GitHub Actions** workflows: `ci-cd.yml` builds and runs tests, `deploy-main.yml` deploys Bicep and then the Function App.
+- **OIDC:** Azure login uses OpenID Connect, so no long-lived Azure credentials are stored in GitHub.
+- Triggers are described exactly in [Workflow](docs/WORKFLOW.md).
+
+---
+
+## Decisions & trade-offs
+
+- **Event Grid instead of a polling BlobTrigger.** The classic BlobTrigger finds new blobs by scanning the container, which can add noticeable delay on a consumption plan and can miss or delay blobs under load. Event Grid pushes a `BlobCreated` event as soon as the blob is written, filtered to the `documents` container, so latency is lower and delivery is retried by Event Grid.
+- **One topic with SQL filters instead of several queues.** All steps publish to `idp-documents` and set a label (`MetadataValidated`, `ProcessingCompleted`, `SummaryCreated`, `PdfGenerated`). Each subscription filters on `sys.Label`. Adding a step means adding a subscription, not a new queue and new sender code. Trade-off: it requires the Standard tier of Service Bus, and routing depends on the label being set correctly.
+- **Cosmos DB serverless.** No provisioned RU/s, so cost follows usage and is close to zero when idle. Trade-off: serverless has per-container storage and throughput limits and runs in a single region, which is acceptable at the target volume.
+- **Logic Apps for notifications instead of code (planned).** Email/Teams notifications are meant to be a Logic App so they can change without redeploying the functions. This is not implemented yet: there is no Logic App in Bicep or in the code.
+
+---
+
+## Known limitations & next steps
+
+- **Idempotency has a race condition.** The duplicate check reads Cosmos DB and then writes (`ExistsAsync` → `SaveAsync`). Two events for the same blob arriving at the same time can both pass. The hash is SHA-256 of `FileName-BlobPath`, not of the file content, so the same file under a new name is not detected, and a changed file at the same path is treated as a duplicate.
+  _Next step:_ hash the content, use the hash as the Cosmos DB `id` in a container partitioned on it and rely on `CreateItemAsync` failing with a conflict, and enable Service Bus duplicate detection with the hash as `MessageId`.
+- **Hosting plan.** The Function App runs on the Consumption plan (`Y1` / `Dynamic`, `kind: functionapp`, i.e. Windows). Linux Consumption is retired on 30 September 2028, and new features land in Flex Consumption.
+  _Next step:_ move to Flex Consumption, which also supports managed identity for deployment storage.
+- **Tests in the pipeline.** The CI workflow runs `dotnet test`, but the test project only contains a placeholder test. The deploy workflow does not run tests at all.
+  _Next step:_ unit tests for validation, hashing and routing, and make deploy depend on CI.
+- **No what-if or approval before deploy.** Bicep is deployed directly, and `deploy-main.yml` also runs on pull requests to `main`.
+  _Next step:_ run `az deployment group what-if` on pull requests, deploy only from `main`, and require approval through a GitHub environment.
+- **Networking.** All services use public endpoints.
+  _Next step:_ VNet integration and private endpoints for Storage, Service Bus, Cosmos DB and Key Vault.
+- **RBAC in Bicep.** No role assignments are defined, and Key Vault uses the access-policy model with an empty policy list.
+  _Next step:_ add role assignments for the managed identity and set `enableRbacAuthorization: true` on Key Vault.
+- **Correlation ID (NFR-6) is not implemented.** The `documentId` is passed in the message body and written to logs and DLQ records, but no correlation ID is set on Service Bus messages, and dependency tracking is turned off in `Program.cs`.
+- **Ingestion failures are not dead-lettered.** Only the Service Bus subscriptions have DLQs. If `MetadataValidation` fails (e.g. unsupported file type), Event Grid retries, but no dead-letter destination is configured.
+- **Output is written to the input container.** `PdfGenerator` uploads `<documentId>.pdf` to the `documents` container, which Event Grid watches, so generated files trigger `MetadataValidation` again. The generated file is also plain text with a `.pdf` name; the QuestPDF generator is registered but not used.
+- **Notifications (FR-6)** are not implemented (see Logic Apps above).
+
+---
+
+## Getting started
 
 ### Prerequisites
 * **Azure CLI** & **Bicep CLI**
-* **.NET 10 SDK** (Isolated Worker)
+* **.NET 10 SDK** (isolated worker)
 * **Azure Functions Core Tools** (for local debugging)
+* **Azurite** (local storage emulator)
 
-### 1. Infrastructure Deployment
-Deploy the foundational Azure resources using the provided Bicep templates:
+### 1. Infrastructure deployment
+Deploy the Azure resources with the Bicep template and the parameter file used by the pipeline:
 ```bash
 az deployment group create \
   --resource-group <your-rg-name> \
-  --template-file ./deployment/main.bicep \
-  --parameters prefix=finsolve env=dev
+  --template-file ./FinSolve.IDP.Deployment/infrastructure/main.bicep \
+  --parameters ./FinSolve.IDP.Deployment/infrastructure/parameters/main.json
 ```
+The template takes `prefix`, `environment` and `location`. Role assignments for the Function App's managed identity are not part of the template and must be added separately.
 
-### 2. Local Configuration
-Create a `local.settings.json` in the function directory:
+### 2. Local configuration
+`FinSolve.IDP.Functions/local.settings.json` needs these values (the app throws on startup if one is missing):
 
-```diff
- {
-   "IsEncrypted": false,
-   "Values": {
-     "AzureWebJobsStorage": "UseDevelopmentStorage=true",
-     "FUNCTIONS_WORKER_RUNTIME": "dotnet-isolated",
-+    "ServiceBusConnection__fullyQualifiedNamespace": "<your-bus>.servicebus.windows.net",
-+    "CosmosDbAccountEndpoint": "<your-cosmos-endpoint>",
-+    "KeyVaultUri": "https://<your-vault>.vault.azure.net/"
-   }
- }
+```json
+{
+  "IsEncrypted": false,
+  "Values": {
+    "AzureWebJobsStorage": "UseDevelopmentStorage=true",
+    "FUNCTIONS_WORKER_RUNTIME": "dotnet-isolated",
+    "KeyVaultUri": "https://<your-vault>.vault.azure.net/",
+    "StorageAccountName": "<your-storage-account>",
+    "CosmosDbAccountEndpoint": "https://<your-cosmos>.documents.azure.com:443/",
+    "Cosmos__Database": "idp-db",
+    "Cosmos__StatusContainer": "documentStatus",
+    "Cosmos__ResultContainer": "processingResults",
+    "Cosmos__DlqContainer": "deadLetters",
+    "BlobStorage__ContainerName": "documents",
+    "ServiceBusConnection__fullyQualifiedNamespace": "<your-bus>.servicebus.windows.net"
+  }
+}
 ```
+Azure services are reached with `DefaultAzureCredential`, so sign in with `az login` and make sure your account has data-plane roles on the resources.
 
-### 3. Run the Application
+### 3. Run the application
 ```bash
 cd FinSolve.IDP.Functions
 func start
 ```
+
 ---
 
-## 🎯 Project Governance & Strategy
-_This project is documented to reflect a professional Enterprise environment._
+## Documentation
 
-| Pillar | Key Focus | Documentation |
+| Area | Focus | Documentation |
 | :--- | :--- | :--- |
-| **Requirements** | FR/NFR, Scalability (10k docs), Success Metrics. | [**Requirements Spec**](docs/REQUIREMENTS.md) |
-| **Architecture** | Component roles, Idempotency, and Logic flow. | [**Technical Deep Dive**](docs/ARCHITECTURE.md) |
-| **Infrastructure** | Modular Bicep, RBAC, and Resource Layers. | [**Infrastructure Spec**](docs/INFRASTRUCTURE.md) |
-| **DevOps** | GitHub Actions, OIDC, and Environment Parity. | [**Workflow Guide**](docs/WORKFLOW.md) |
-| **FinOps** | $0 Idle cost, Serverless-First, Consumption Tiers. | [**Cost Strategy**](docs/STRATEGY.md) |
+| **Requirements** | FR/NFR, targets, implementation status. | [Requirements](docs/REQUIREMENTS.md) |
+| **Architecture** | Functions, messaging, idempotency, failure path. | [Architecture](docs/ARCHITECTURE.md) |
+| **Infrastructure** | Bicep modules and configuration. | [Infrastructure](docs/INFRASTRUCTURE.md) |
+| **DevOps** | GitHub Actions workflows, triggers, OIDC. | [Workflow](docs/WORKFLOW.md) |
+| **FinOps & risks** | Consumption tiers, cost levers, risks. | [FinOps & risks](docs/STRATEGY.md) |
 
 ---
 
-## 💰 FinOps: The Consumption-First Strategy
-This architecture is engineered for **Zero Waste**. By utilizing a 100% consumption-based model, the infrastructure cost scales linearly with the workload.
+## FinOps: consumption first
 
-- **Azure Functions (Y1):** Scaled to zero when idle.
-- **Cosmos DB Serverless:** No provisioned RU/s — pay only for actual operations.
-- **App Insights:** Smart sampling (5%) to balance observability and ingestion costs.
+Every compute and data service uses a consumption or serverless tier, so cost follows the workload. Service Bus Standard has a fixed base charge.
+
+- **Azure Functions (Y1):** scales to zero when idle.
+- **Cosmos DB serverless:** no provisioned RU/s; pay per operation.
+- **Application Insights:** 5% sampling (`host.json` and `Program.cs`) to limit ingestion cost.
 
 > [!NOTE]
-> **Why this matters:** By defining **NFR-5 (Fault Tolerance)** before writing code, the system was built with Dead-Letter Queues (DLQ) from day one, ensuring no financial data is ever lost.
-
----
+> Retries and dead-lettering were designed in from the start (NFR-5): every Service Bus subscription has `maxDeliveryCount: 5`, and dead-lettered messages are saved to Cosmos DB for review. The ingestion step (Event Grid) does not have a dead-letter destination yet.
