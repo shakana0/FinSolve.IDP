@@ -1,54 +1,54 @@
 ---
 
-## 📋 Requirement Specification: FinSolve IDP
+## Requirement specification: FinSolve IDP
 
-_This document defines the functional and non-functional requirements for the Intelligent Document Processing (IDP) system, ensuring strict alignment between business goals and technical execution._
+_Functional and non-functional requirements for the FinSolve event-driven document pipeline, with the current implementation status of each._
 
-### 1. Business Context & Goal
-The manual handling of financial documents is slow, error-prone, and expensive. The goal of **FinSolve IDP** is to provide a 100% automated, cloud-native pipeline that extracts metadata and insights from uploaded documents with minimal human intervention.
+### 1. Business context and goal
+Manual handling of financial documents is slow, error-prone and expensive. The goal of **FinSolve IDP** is an automated, cloud-native pipeline that validates uploaded documents, processes them and records the result with minimal human intervention.
 
-#### **Success Metrics:**
-* **Efficiency:** Reduce document processing time from minutes to seconds (**< 10s**).
-* **Cost:** Maintain an operational cost of less than **2 SEK per 1,000 documents**.
-* **Accuracy:** Ensure **100% data integrity** through validation and idempotency checks.
-
----
-
-### 2. Functional Requirements (FR)
-_Definition of the specific behaviors and features of the system._
-
-| ID | Requirement | Description |
-| :--- | :--- | :--- |
-| **FR-1** | **Automated Ingestion** | The system must automatically trigger a processing workflow upon file upload to Azure Blob Storage. |
-| **FR-2** | **Metadata Validation** | Each document must be validated for file type (PDF/JSON/CSV) and size before further processing. |
-| **FR-3** | **Idempotent Processing** | The system must detect duplicate uploads using SHA-256 hashing to prevent redundant compute costs. |
-| **FR-4** | **Async Orchestration** | Processing steps must be decoupled via a message broker (Service Bus) to allow for independent scaling. |
-| **FR-5** | **Persistence** | Extracted data and document status must be stored in a schema-less database (Cosmos DB). |
-| **FR-6** | **External Notification** | The system must notify external stakeholders via Logic Apps upon successful completion or critical failure. |
+#### Targets
+No load tests or measurements are checked into the repo, so these are targets.
+* **Latency:** End-to-end processing in under 10 seconds per standard document (target).
+* **Cost:** Less than 2 SEK per 1,000 documents (target).
+* **Integrity:** Every accepted document either completes or ends up in a dead-letter record; duplicates are skipped (target).
 
 ---
 
-### 3. Non-Functional Requirements (NFR)
-_Definition of the operational standards and quality attributes—the core focus for a Cloud Architect._
+### 2. Functional requirements (FR)
 
-#### **3.1 Scalability & Performance**
-* **NFR-1 (Elastic Scale):** The system must handle workloads ranging from 0 to 10,000 documents per day without manual intervention.
-* **NFR-2 (Latency):** Total end-to-end processing time (Ingestion to Persistence) must be under 10 seconds for standard documents.
-
-#### **3.2 Security (Zero-Trust)**
-* **NFR-3 (Identity):** All cloud services must communicate using **Managed Identities (RBAC)**. No secrets or connection strings allowed in app settings.
-* **NFR-4 (Encryption):** All data must be encrypted at rest and in transit (TLS 1.2 minimum).
-
-#### **3.3 Reliability & Resiliency**
-* **NFR-5 (Fault Tolerance):** The system must implement retry-policies and **Dead-Letter Queues (DLQ)** for all asynchronous steps.
-* **NFR-6 (Observability):** Distributed tracing must be implemented via **Application Insights** to allow full "Correlation ID" tracking of a document.
+| ID | Requirement | Description | Status |
+| :--- | :--- | :--- | :--- |
+| **FR-1** | **Automated ingestion** | A processing workflow starts automatically when a file is uploaded to the `documents` blob container. | Implemented (Event Grid → `MetadataValidation`) |
+| **FR-2** | **Metadata validation** | Each document is validated for file type (PDF, TXT, CSV, DOCX) and size before further processing. | Partly: type and non-empty content are checked; `.json` is recognised but rejected; no size check |
+| **FR-3** | **Idempotent processing** | Duplicate uploads are detected with SHA-256 hashing to avoid redundant processing. | Partly: hash of file name + path, not content; check is not atomic |
+| **FR-4** | **Async orchestration** | Processing steps are decoupled through a message broker (Service Bus) for independent scaling. | Implemented (topic `idp-documents`, four subscriptions) |
+| **FR-5** | **Persistence** | Processing results and document status are stored in Cosmos DB. | Implemented |
+| **FR-6** | **External notification** | Stakeholders are notified via Logic Apps on completion or critical failure. | Not implemented |
 
 ---
 
-### 4. User Persona & Use Case
+### 3. Non-functional requirements (NFR)
+_Operational standards and quality attributes._
+
+#### 3.1 Scalability and performance
+* **NFR-1 (Elastic scale):** Handle 0 to 10,000 documents per day without manual intervention (target; not load tested).
+* **NFR-2 (Latency):** End-to-end processing time (ingestion to persistence) under 10 seconds for standard documents (target; not measured).
+
+#### 3.2 Security (identity-first)
+* **NFR-3 (Identity):** Services communicate using **managed identities**. Blob Storage, Service Bus, Cosmos DB, Key Vault and `AzureWebJobsStorage` use the identity. Exceptions: `APPLICATIONINSIGHTS_CONNECTION_STRING` is an app setting, and role assignments are not yet defined in Bicep.
+* **NFR-4 (Encryption):** Data is encrypted at rest (platform default) and in transit; the storage account enforces TLS 1.2 minimum.
+
+#### 3.3 Reliability and resiliency
+* **NFR-5 (Fault tolerance):** Retries and **dead-letter queues (DLQ)** for asynchronous steps. Implemented for all Service Bus subscriptions (`maxDeliveryCount: 5`). The Event Grid ingestion step has no dead-letter destination yet.
+* **NFR-6 (Observability):** Telemetry goes to **Application Insights** with 5% sampling. End-to-end correlation ID tracking is **not implemented**; see Known limitations in the README.
+
+---
+
+### 4. User persona and use case
 
 > [!IMPORTANT]
-> **User Story:**
-> "As a Financial Auditor, I want to drop 500 invoices into a folder and see their status updated in the dashboard within seconds, so that I can focus on anomaly detection instead of data entry."
+> **User story:**
+> "As a financial auditor, I want to drop 500 invoices into a folder and see their status updated within seconds, so that I can focus on anomaly detection instead of data entry."
 
 ---
